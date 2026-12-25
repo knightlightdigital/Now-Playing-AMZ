@@ -3,15 +3,19 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT_DIR/app"
-BRIDGE_DIR="$ROOT_DIR/bridge"
 DIST_DIR="$ROOT_DIR/dist"
-CACHE_DIR="$ROOT_DIR/.cache"
+
+DEFAULT_VERSION="2.0.0-beta.1"
+if [[ -f "$ROOT_DIR/VERSION" ]]; then
+  DEFAULT_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")"
+fi
 
 APP_NAME="${APP_NAME:-Now Playing AMZ}"
-BUNDLE_ID="${BUNDLE_ID:-now-playing-amz}"
-APP_VERSION="${APP_VERSION:-1.0.1}"
+BUNDLE_ID="${BUNDLE_ID:-com.knightlightdigital.now-playing-amz}"
+APP_VERSION="${APP_VERSION:-$DEFAULT_VERSION}"
 APP_BUILD="${APP_BUILD:-1}"
-NODE_VERSION="${NODE_VERSION:-22.14.0}"
+APP_CATEGORY="${APP_CATEGORY:-public.app-category.music}"
+PROVISIONING_PROFILE="${PROVISIONING_PROFILE:-}"
 
 UNIVERSAL=0
 
@@ -22,7 +26,7 @@ for arg in "$@"; do
       ;;
     -h|--help)
       echo "Usage: $0 [--universal]"
-      echo "  --universal  Build universal (arm64 + x86_64) Swift & Node binaries"
+      echo "  --universal  Build universal (arm64 + x86_64) Swift binary"
       exit 0
       ;;
     *)
@@ -33,27 +37,6 @@ for arg in "$@"; do
 done
 
 BUNDLE="$DIST_DIR/${APP_NAME}.app"
-
-download_node_arch() {
-  local arch="$1" # arm64 or x64
-  local tarball="node-v${NODE_VERSION}-darwin-${arch}.tar.gz"
-  local url="https://nodejs.org/dist/v${NODE_VERSION}/${tarball}"
-  local out_dir="$CACHE_DIR/node/v${NODE_VERSION}/${arch}"
-  local bin_path="$out_dir/bin/node"
-
-  if [[ -x "$bin_path" ]]; then
-    echo "$bin_path"
-    return 0
-  fi
-
-  mkdir -p "$out_dir"
-  echo "==> Downloading Node.js v${NODE_VERSION} (${arch})..." >&2
-  curl -fL --progress-bar "$url" -o "$CACHE_DIR/node/${tarball}"
-  tar -xzf "$CACHE_DIR/node/${tarball}" -C "$out_dir" --strip-components=1
-  rm -f "$CACHE_DIR/node/${tarball}"
-  chmod +x "$bin_path"
-  echo "$bin_path"
-}
 
 generate_icns() {
   local svg_path="$1"
@@ -82,10 +65,7 @@ generate_icns() {
   rm -rf "$tmp_dir"
 }
 
-echo "==> Installing bridge dependencies..."
-(cd "$BRIDGE_DIR" && npm install --omit=dev --no-audit --no-fund)
-
-echo "==> Building Swift release binary..."
+echo "==> Building native Swift release binary..."
 if [[ "$UNIVERSAL" -eq 1 ]]; then
   (cd "$APP_DIR" && swift build -c release --arch arm64 --arch x86_64)
   BINARY="$APP_DIR/.build/apple/Products/Release/NowPlayingAMZ"
@@ -104,30 +84,19 @@ fi
 
 echo "==> Assembling $BUNDLE..."
 rm -rf "$BUNDLE"
-mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources/bridge" "$BUNDLE/Contents/Resources/node"
+mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 
 cp "$BINARY" "$BUNDLE/Contents/MacOS/NowPlayingAMZ"
 chmod +x "$BUNDLE/Contents/MacOS/NowPlayingAMZ"
 
-# Bundle standalone official Node.js runtime (avoids Homebrew dylib dependencies)
-BUNDLED_NODE="$BUNDLE/Contents/Resources/node/node"
-if [[ "$UNIVERSAL" -eq 1 ]]; then
-  NODE_ARM64="$(download_node_arch arm64)"
-  NODE_X64="$(download_node_arch x64)"
-  echo "==> Creating universal Node.js binary..."
-  lipo -create "$NODE_ARM64" "$NODE_X64" -output "$BUNDLED_NODE"
-  chmod +x "$BUNDLED_NODE"
-else
-  HOST_ARCH="$(uname -m)"
-  NODE_ARCH="arm64"
-  [[ "$HOST_ARCH" == "x86_64" ]] && NODE_ARCH="x64"
-  NODE_BIN="$(download_node_arch "$NODE_ARCH")"
-  cp "$NODE_BIN" "$BUNDLED_NODE"
-  chmod +x "$BUNDLED_NODE"
+# Embed provisioning profile when building for Mac App Store / TestFlight
+if [[ -n "$PROVISIONING_PROFILE" ]]; then
+  if [[ ! -f "$PROVISIONING_PROFILE" ]]; then
+    echo "Error: PROVISIONING_PROFILE not found at $PROVISIONING_PROFILE" >&2
+    exit 1
+  fi
+  cp "$PROVISIONING_PROFILE" "$BUNDLE/Contents/embedded.provisionprofile"
 fi
-
-# Copy bridge JS runtime into app bundle resources
-rsync -a --exclude 'test' "$BRIDGE_DIR/" "$BUNDLE/Contents/Resources/bridge/"
 
 # Generate AppIcon.icns from assets/icon.svg
 ICON_PLIST_ENTRY=""
@@ -162,17 +131,16 @@ ${ICON_PLIST_ENTRY}
     <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${APP_BUILD}</string>
+    <key>LSApplicationCategoryType</key>
+    <string>${APP_CATEGORY}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
-    </dict>
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
 </dict>
 </plist>
 EOF
@@ -180,5 +148,6 @@ EOF
 echo "==> Built: $BUNDLE"
 echo "    Bundle ID: $BUNDLE_ID"
 echo "    App Name:  $APP_NAME"
-echo "    Node:      $("$BUNDLED_NODE" --version)"
+echo "    Version:   $APP_VERSION ($APP_BUILD)"
+echo "    Size:      $(du -sh "$BUNDLE" | awk '{print $1}')"
 echo "    Launch:    open \"$BUNDLE\""

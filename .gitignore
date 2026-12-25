@@ -1,6 +1,3 @@
-# Node
-bridge/node_modules/
-
 # Swift
 app/.build/
 app/.swiftpm/
@@ -9,12 +6,14 @@ app/.swiftpm/
 dist/
 .cache/
 
-# Certificates, keys, and local secrets
+# Certificates, keys, profiles, and local secrets
 *.p12
 *.cer
 *.pem
 *.key
 *.certSigningRequest
+*.provisionprofile
+*.pkg
 .env
 .env.*
 
