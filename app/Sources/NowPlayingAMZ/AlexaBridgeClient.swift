@@ -33,6 +33,7 @@ final class AlexaBridgeClient: ObservableObject {
     private let authStore: KeychainAuthStore
     private let authManager: AlexaAuthManager
     private let apiClient: AlexaAPIClient
+    private let pushClient: AlexaPushClient
     private let loginWindowController: AmazonLoginWindowController
 
     private var credentials: AlexaCredentials?
@@ -40,6 +41,7 @@ final class AlexaBridgeClient: ObservableObject {
     private var playerBySerial: [String: NowPlaying] = [:]
     private var volumeBySerial: [String: DeviceVolume] = [:]
     private var volumeCommandHoldUntil: [String: Date] = [:]
+    private var deviceRefreshTasks: [String: Task<Void, Never>] = [:]
     private var lastActiveSerial: String?
 
     private var pollTask: Task<Void, Never>?
@@ -60,11 +62,13 @@ final class AlexaBridgeClient: ObservableObject {
     init(
         authStore: KeychainAuthStore = KeychainAuthStore(),
         authManager: AlexaAuthManager = AlexaAuthManager(),
-        apiClient: AlexaAPIClient = AlexaAPIClient()
+        apiClient: AlexaAPIClient = AlexaAPIClient(),
+        pushClient: AlexaPushClient = AlexaPushClient()
     ) {
         self.authStore = authStore
         self.authManager = authManager
         self.apiClient = apiClient
+        self.pushClient = pushClient
         self.loginWindowController = AmazonLoginWindowController()
 
         let savedRegion = UserDefaults.standard.string(forKey: "selectedRegion")
@@ -91,6 +95,8 @@ final class AlexaBridgeClient: ObservableObject {
         progressTask?.cancel()
         volumeDebounceTask?.cancel()
         volumeReconcileTask?.cancel()
+        cancelDeviceRefreshTasks()
+        pushClient.stop()
         loginWindowController.close()
     }
 
@@ -140,6 +146,9 @@ final class AlexaBridgeClient: ObservableObject {
 
     func startAmazonLogin() {
         pollTask?.cancel()
+        cancelDeviceRefreshTasks()
+        pushClient.stop()
+        wsConnected = false
         errorMessage = nil
         isBusy = true
 
@@ -173,6 +182,8 @@ final class AlexaBridgeClient: ObservableObject {
         pollTask?.cancel()
         volumeDebounceTask?.cancel()
         volumeReconcileTask?.cancel()
+        cancelDeviceRefreshTasks()
+        pushClient.stop()
         loginWindowController.close()
 
         authStore.clear()
@@ -350,6 +361,7 @@ final class AlexaBridgeClient: ObservableObject {
         publishState()
 
         await pollPlayers()
+        startPushConnection()
         startPollingLoop()
     }
 
@@ -363,6 +375,9 @@ final class AlexaBridgeClient: ObservableObject {
             authStore.save(refreshed)
             credentials = refreshed
             apiClient.updateCredentials(refreshed)
+            if status == .connected {
+                startPushConnection()
+            }
             return true
         } catch {
             return false
@@ -371,8 +386,172 @@ final class AlexaBridgeClient: ObservableObject {
 
     private func handleExpiredSession() {
         pollTask?.cancel()
+        cancelDeviceRefreshTasks()
+        pushClient.stop()
+        wsConnected = false
         status = .unauthenticated
         errorMessage = "Amazon session expired. Please sign in again."
+    }
+
+    // MARK: - Real-Time Push
+
+    private func startPushConnection() {
+        guard let creds = credentials else { return }
+        pushClient.start(credentials: creds) { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handlePushEvent(event)
+            }
+        }
+    }
+
+    private func handlePushEvent(_ event: AlexaPushEvent) {
+        guard status == .connected else { return }
+
+        switch event {
+        case .connected:
+            wsConnected = true
+
+        case .disconnected:
+            wsConnected = false
+
+        case .audioPlayerStateChange(let serial, let audioState):
+            if audioState == "PLAYING" {
+                lastActiveSerial = serial
+            }
+            if let existing = playerBySerial[serial] {
+                let mappedState: PlaybackState
+                switch audioState {
+                case "PLAYING": mappedState = .playing
+                case "INTERRUPTED": mappedState = .paused
+                case "FINISHED": mappedState = .idle
+                default: mappedState = existing.state
+                }
+                playerBySerial[serial] = NowPlaying(
+                    deviceSerialNumber: existing.deviceSerialNumber,
+                    deviceName: existing.deviceName,
+                    state: mappedState,
+                    title: existing.title,
+                    artist: existing.artist,
+                    album: existing.album,
+                    provider: existing.provider,
+                    artUrl: existing.artUrl,
+                    volume: existing.volume,
+                    muted: existing.muted,
+                    progressSeconds: existing.progressSeconds,
+                    durationSeconds: existing.durationSeconds,
+                    canPlayPause: existing.canPlayPause,
+                    canNext: existing.canNext,
+                    canPrevious: existing.canPrevious,
+                    updatedAt: AlexaParser.isoNow()
+                )
+                publishState()
+            }
+            scheduleDeviceAndParentGroupRefresh(serial, delayMs: 500)
+
+        case .mediaChange(let serial):
+            lastActiveSerial = serial
+            scheduleDeviceAndParentGroupRefresh(serial, delayMs: 450)
+
+        case .mediaQueueChange(let serial):
+            scheduleDeviceAndParentGroupRefresh(serial, delayMs: 600)
+
+        case .mediaProgressChange(let serial, let progressMs, let lengthMs):
+            if let existing = playerBySerial[serial] {
+                let progressSec = max(0, Int((Double(progressMs) / 1000.0).rounded()))
+                let durationSec: Int
+                if let len = lengthMs, len > 0 {
+                    durationSec = Int((Double(len) / 1000.0).rounded())
+                } else {
+                    durationSec = existing.durationSeconds
+                }
+                playerBySerial[serial] = NowPlaying(
+                    deviceSerialNumber: existing.deviceSerialNumber,
+                    deviceName: existing.deviceName,
+                    state: existing.state,
+                    title: existing.title,
+                    artist: existing.artist,
+                    album: existing.album,
+                    provider: existing.provider,
+                    artUrl: existing.artUrl,
+                    volume: existing.volume,
+                    muted: existing.muted,
+                    progressSeconds: progressSec,
+                    durationSeconds: durationSec,
+                    canPlayPause: existing.canPlayPause,
+                    canNext: existing.canNext,
+                    canPrevious: existing.canPrevious,
+                    updatedAt: AlexaParser.isoNow()
+                )
+                publishState()
+            }
+
+        case .volumeChange(let serial, let vol, let muted):
+            let now = Date()
+            let isoNow = AlexaParser.isoNow()
+
+            func applyIfAllowed(to targetSerial: String) -> Bool {
+                let holdUntil = volumeCommandHoldUntil[targetSerial] ?? .distantPast
+                if now < holdUntil, let cached = volumeBySerial[targetSerial], cached.volume != vol {
+                    return false
+                }
+                volumeBySerial[targetSerial] = DeviceVolume(volume: vol, muted: muted, updatedAt: now)
+                if let existing = playerBySerial[targetSerial] {
+                    playerBySerial[targetSerial] = NowPlaying(
+                        deviceSerialNumber: existing.deviceSerialNumber,
+                        deviceName: existing.deviceName,
+                        state: existing.state,
+                        title: existing.title,
+                        artist: existing.artist,
+                        album: existing.album,
+                        provider: existing.provider,
+                        artUrl: existing.artUrl,
+                        volume: vol,
+                        muted: muted,
+                        progressSeconds: existing.progressSeconds,
+                        durationSeconds: existing.durationSeconds,
+                        canPlayPause: existing.canPlayPause,
+                        canNext: existing.canNext,
+                        canPrevious: existing.canPrevious,
+                        updatedAt: isoNow
+                    )
+                }
+                return true
+            }
+
+            var changed = applyIfAllowed(to: serial)
+            for dev in rawDevices where dev.isGroup && dev.clusterMembers.contains(serial) {
+                if applyIfAllowed(to: dev.serialNumber) {
+                    changed = true
+                }
+            }
+            if changed {
+                publishState()
+            }
+        }
+    }
+
+    private func scheduleDeviceAndParentGroupRefresh(_ serialNumber: String, delayMs: UInt64) {
+        scheduleDeviceRefresh(serialNumber, delayMs: delayMs)
+        for dev in rawDevices where dev.isGroup && dev.clusterMembers.contains(serialNumber) {
+            scheduleDeviceRefresh(dev.serialNumber, delayMs: delayMs)
+        }
+    }
+
+    private func scheduleDeviceRefresh(_ serialNumber: String, delayMs: UInt64) {
+        deviceRefreshTasks[serialNumber]?.cancel()
+        deviceRefreshTasks[serialNumber] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.deviceRefreshTasks.removeValue(forKey: serialNumber)
+            await self.refreshSingleDevice(serialNumber, emit: true)
+        }
+    }
+
+    private func cancelDeviceRefreshTasks() {
+        for task in deviceRefreshTasks.values {
+            task.cancel()
+        }
+        deviceRefreshTasks.removeAll()
     }
 
     // MARK: - Polling & Device Sync
@@ -383,13 +562,19 @@ final class AlexaBridgeClient: ObservableObject {
             var tickCount = 0
             while !Task.isCancelled {
                 guard let self else { break }
-                let delaySeconds: UInt64 = (self.nowPlaying?.state == .playing) ? 5 : 15
+                let isPlaying = (self.nowPlaying?.state == .playing)
+                let delaySeconds: UInt64
+                if self.wsConnected {
+                    delaySeconds = isPlaying ? 30 : 60
+                } else {
+                    delaySeconds = isPlaying ? 5 : 15
+                }
                 try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
                 guard !Task.isCancelled, self.status == .connected else { break }
 
                 tickCount += 1
-                // Refresh device list periodically (~every 20 ticks)
-                if tickCount % 20 == 0 {
+                // Refresh device list periodically
+                if tickCount % 12 == 0 {
                     await self.fetchDevices()
                 }
                 await self.pollPlayers()
