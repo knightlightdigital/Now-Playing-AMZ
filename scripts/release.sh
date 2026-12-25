@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build, Developer ID code-sign, package into a .dmg, notarize, and staple
-# "Now Playing AMZ" for direct website distribution.
+# Build, Developer ID code-sign (with App Sandbox + Hardened Runtime),
+# package into a .dmg, notarize, and staple "Now Playing AMZ" for direct distribution.
 #
 # Required environment variables:
 #   SIGN_IDENTITY   e.g. "Developer ID Application: Your Name (TEAMID1234)"
@@ -11,17 +11,23 @@ set -euo pipefail
 #
 # Optional environment variables:
 #   APP_NAME        Default: "Now Playing AMZ"
-#   BUNDLE_ID       Default: "now-playing-amz"
-#   APP_VERSION     Default: "1.0.0"
-#   NODE_VERSION    Default: "22.14.0"
+#   BUNDLE_ID       Default: "com.knightlightdigital.now-playing-amz"
+#   APP_VERSION     Default: contents of ./VERSION
+#   APP_BUILD       Default: "1"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 PACKAGING_DIR="$ROOT_DIR/packaging"
 
+DEFAULT_VERSION="2.0.0-beta.1"
+if [[ -f "$ROOT_DIR/VERSION" ]]; then
+  DEFAULT_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")"
+fi
+
 APP_NAME="${APP_NAME:-Now Playing AMZ}"
-BUNDLE_ID="${BUNDLE_ID:-now-playing-amz}"
-APP_VERSION="${APP_VERSION:-1.0.1}"
+BUNDLE_ID="${BUNDLE_ID:-com.knightlightdigital.now-playing-amz}"
+APP_VERSION="${APP_VERSION:-$DEFAULT_VERSION}"
+APP_BUILD="${APP_BUILD:-1}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 
@@ -61,31 +67,19 @@ if [[ "$SKIP_NOTARIZE" -eq 0 && -z "$NOTARY_PROFILE" ]]; then
   exit 1
 fi
 
-# 1. Build app bundle with bundled standalone Node.js
+# 1. Build native Swift app bundle
 BUILD_FLAGS=()
 if [[ "$UNIVERSAL" -eq 1 ]]; then
   BUILD_FLAGS+=(--universal)
 fi
 
-APP_NAME="$APP_NAME" BUNDLE_ID="$BUNDLE_ID" APP_VERSION="$APP_VERSION" \
+APP_NAME="$APP_NAME" BUNDLE_ID="$BUNDLE_ID" APP_VERSION="$APP_VERSION" APP_BUILD="$APP_BUILD" \
   "$ROOT_DIR/scripts/build-app.sh" "${BUILD_FLAGS[@]}"
 
 BUNDLE="$DIST_DIR/${APP_NAME}.app"
 DMG_PATH="$DIST_DIR/NowPlayingAMZ-${APP_VERSION}.dmg"
 
-# 2. Code-sign inside-out with Hardened Runtime + secure timestamp
-echo "==> Signing nested binaries inside bridge (if any)..."
-while IFS= read -r -d '' bin; do
-  codesign --force --options runtime --timestamp \
-    --sign "$SIGN_IDENTITY" "$bin"
-done < <(find "$BUNDLE/Contents/Resources/bridge" -type f \( -name '*.node' -o -name '*.dylib' -o -name '*.so' \) -print0)
-
-echo "==> Signing bundled Node.js with JIT entitlements..."
-codesign --force --options runtime --timestamp \
-  --entitlements "$PACKAGING_DIR/entitlements-node.plist" \
-  --sign "$SIGN_IDENTITY" \
-  "$BUNDLE/Contents/Resources/node/node"
-
+# 2. Code-sign with Hardened Runtime + App Sandbox entitlements + secure timestamp
 echo "==> Signing main Swift executable..."
 codesign --force --options runtime --timestamp \
   --entitlements "$PACKAGING_DIR/entitlements-app.plist" \
@@ -138,5 +132,5 @@ else
 fi
 
 echo ""
-echo "==> Release ready for website distribution:"
+echo "==> Release ready for direct distribution:"
 echo "    $DMG_PATH"

@@ -5,15 +5,16 @@
 <h1 align="center">Now Playing AMZ</h1>
 
 <p align="center">
-  A native macOS menu bar app that displays what is currently playing on your Amazon Alexa / Echo speakers—with album artwork, live track progress, playback controls, volume slider, and multi-speaker switching.
+  A lightweight, 100% native macOS menu bar app that displays what is currently playing on your Amazon Alexa / Echo speakers—with album artwork, live track progress, playback controls, volume slider, and multi-speaker switching.
 </p>
 
 ## Features
 
-- **Menu bar player** — Lives cleanly in your macOS menu bar (no Dock icon) and shows `♪ Artist – Track` when music is playing.
+- **Native SwiftUI menu bar player** — Lives cleanly in your macOS menu bar (no Dock icon, no Electron, no Node.js runtime) and shows `♪ Artist – Track` when music is playing.
 - **Rich popover controls** — Album artwork, live track progress bar, play/pause/skip controls, absolute volume slider (including Echo stereo pairs and multi-room groups), and speaker picker.
-- **Real-time updates** — Receives live playback and volume updates over Alexa's push connection without heavy polling.
-- **Local-only privacy** — Your Amazon session stays on your Mac; no third-party servers or analytics are involved.
+- **Real-time updates** — Native Swift WebSocket push client (`URLSessionWebSocketTask`) for instant playback, track, and volume updates.
+- **Local-only privacy & Keychain storage** — Sign in via an in-app `WKWebView` directly with Amazon; your session tokens are stored in your macOS Keychain with no third-party servers or analytics.
+- **App Sandbox compliant** — Runs cleanly under macOS App Sandbox with only outbound network access (`com.apple.security.network.client`).
 
 ## Download
 
@@ -27,15 +28,16 @@ Download the latest universal macOS `.dmg` (Apple Silicon & Intel, macOS 13+) fr
 
 1. Click the speaker icon in your macOS menu bar.
 2. Choose your Amazon region (e.g., `amazon.com`, `amazon.co.uk`, `amazon.de`, `amazon.ca`, `amazon.co.jp`).
-3. Click **Sign in with Amazon** to open a local sign-in page in your browser and complete Amazon login (including 2FA if enabled).
+3. Click **Sign in with Amazon** to open the secure in-app sign-in window and complete Amazon login (including 2FA if enabled).
 4. Once signed in, the app connects automatically and discovers your Echo speakers. You can sign out at any time from the popover menu.
 
 ## How It Works
 
-Because Amazon does not provide an official public API for real-time Echo playback, **Now Playing AMZ** pairs two lightweight local components:
+Because Amazon does not provide an official public API for real-time Echo playback, **Now Playing AMZ** implements the full Alexa client natively in Swift (`app/`):
 
-1. **Native macOS Menu Bar App (`app/`)** — A SwiftUI `MenuBarExtra` app targeting macOS 13 (Ventura) and later.
-2. **Local Alexa Bridge (`bridge/`)** — A loopback-only (`127.0.0.1`) Node.js helper managed automatically by the Mac app. It handles Amazon browser sign-in, automatic session refresh, real-time WebSocket playback events, and Server-Sent Events (SSE) streaming to the menu bar UI.
+- **Authentication (`AlexaAuthManager` + `AmazonLoginWindowController`)** — In-app `WKWebView` Amazon OAuth PKCE sign-in, device token registration, automatic cookie refresh, and macOS Keychain persistence (`KeychainAuthStore`).
+- **Alexa REST API (`AlexaAPIClient`)** — Native `URLSession` client for device discovery, now-playing metadata, playback transport commands, WHA absolute volume sequences, and multi-device volume sync.
+- **Real-Time Push (`AlexaPushClient`)** — Native `URLSessionWebSocketTask` client with RSA-SHA256 `mac_dms` signing for live playback, track, progress, and volume events.
 
 ## Building from Source
 
@@ -43,7 +45,6 @@ Because Amazon does not provide an official public API for real-time Echo playba
 
 - macOS 13 (Ventura) or later
 - Xcode Command Line Tools (`xcode-select --install`)
-- Node.js 18+ (e.g., `brew install node`)
 
 ### Build & Run Locally
 
@@ -55,25 +56,38 @@ open "dist/Now Playing AMZ.app"
 ### Development & Tests
 
 ```bash
-# Run bridge unit tests
-cd bridge && npm test
+# Run Swift unit tests
+cd app && swift test
 
 # Run the Swift app directly from source
 cd app && swift run
 ```
 
-## Open-Source Acknowledgments & Unofficial Amazon Endpoints
+### Packaging
 
-This project relies on open-source community libraries that interface with Amazon's unofficial Alexa web and mobile endpoints:
+- **Direct distribution (Developer ID + Notarized `.dmg`):**
+  ```bash
+  SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+  NOTARY_PROFILE="AC_PASSWORD" \
+    ./scripts/release.sh
+  ```
+- **Mac App Store (`.pkg` for Transporter / App Store Connect):**
+  ```bash
+  APP_SIGN_IDENTITY="Apple Distribution: Your Name (TEAMID)" \
+  INSTALLER_SIGN_IDENTITY="3rd Party Mac Developer Installer: Your Name (TEAMID)" \
+  PROVISIONING_PROFILE="/path/to/NowPlayingAMZ.provisionprofile" \
+    ./scripts/release-mas.sh
+  ```
 
-- **[`alexa-remote2`](https://github.com/Apollon77/alexa-remote)** (by Ingo Fischer / Apollon77, MIT License; originally based on `alexa-remote` by Soef) — Provides the Node.js client for Amazon's Alexa endpoints, including:
-  - Device discovery (`/api/devices-v2/device`)
-  - Now-playing metadata and playback state (`/api/np/player`)
-  - Playback transport commands (`/api/np/command`)
-  - Absolute volume sequence commands (`/api/behaviors/preview`, `Alexa.DeviceControls.Volume`)
-  - Multi-device volume state (`/api/devices/deviceType/dsn/audio/v1/allDeviceVolumes`)
-  - Real-time playback, media, and volume push events via Amazon's Alexa WebSocket/MQTT service
-- **[`alexa-cookie2`](https://github.com/Apollon77/alexa-cookie)** (by Apollon77, MIT License) — Provides the local loopback browser proxy flow and automatic cookie refresh across regional Amazon domains.
-- **[Node.js](https://nodejs.org)** (MIT License) — Bundled as a standalone runtime inside the `.app` bundle so end users do not need to install Node.js separately.
+## Acknowledgments & Unofficial Amazon Endpoints
+
+The protocol implementation in this native Swift client was informed by the open-source community documentation and reference implementations in [`alexa-remote2`](https://github.com/Apollon77/alexa-remote) and [`alexa-cookie2`](https://github.com/Apollon77/alexa-cookie) (by Apollon77, MIT License), interfacing with Amazon's unofficial Alexa endpoints:
+
+- Device discovery (`/api/devices-v2/device`)
+- Now-playing metadata and playback state (`/api/np/player`)
+- Playback transport commands (`/api/np/command`)
+- Absolute volume sequence commands (`/api/behaviors/preview`, `Alexa.DeviceControls.Volume`)
+- Multi-device volume state (`/api/devices/deviceType/dsn/audio/v1/allDeviceVolumes`)
+- Real-time playback, media, and volume push events via Amazon's Alexa WebSocket push service
 
 > **Disclaimer:** Now Playing AMZ is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Amazon. Amazon, Alexa, and Echo are trademarks of Amazon.com, Inc. or its affiliates. Because this app relies on unofficial Alexa endpoints, future changes by Amazon may affect compatibility.

@@ -20,32 +20,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: bridge/package-lock.json
-
-      - name: Run bridge unit tests
-        working-directory: bridge
-        run: |
-          npm ci
-          npm test
+      - name: Run Swift unit tests
+        working-directory: app
+        run: swift test
 
       - name: Resolve version and release tag
         id: meta
         run: |
-          PKG_VERSION="$(node -p "require('./bridge/package.json').version")"
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
             APP_VERSION="${GITHUB_REF_NAME#v}"
           else
-            RELEASE_TAG="v${PKG_VERSION}"
-            APP_VERSION="${PKG_VERSION}"
+            RELEASE_TAG="v${FILE_VERSION}"
+            APP_VERSION="${FILE_VERSION}"
+          fi
+          IS_PRERELEASE="false"
+          if [[ "$APP_VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
           fi
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
           echo "dmg_path=dist/NowPlayingAMZ-${APP_VERSION}.dmg" >> "$GITHUB_OUTPUT"
 
       - name: Check signing and notarization configuration
@@ -148,26 +144,29 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
           APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
           DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
         run: |
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
           rm -f "$NOTES_FILE"
-          NOTES_FILE="$NOTES_FILE" node -e '
-            const fs = require("fs");
-            const ver = process.env.APP_VERSION;
-            const lines = fs.existsSync("CHANGELOG.md")
-              ? fs.readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/)
-              : [];
-            const start = lines.findIndex(
-              (l) => l.startsWith(`## [${ver}]`) || l.startsWith(`## [v${ver}]`)
-            );
-            if (start !== -1) {
-              let end = lines.findIndex((l, i) => i > start && l.startsWith("## ["));
-              if (end === -1) end = lines.length;
-              const notes = lines.slice(start + 1, end).join("\n").trim();
-              if (notes) fs.writeFileSync(process.env.NOTES_FILE, notes + "\n");
-            }
-          '
+          NOTES_FILE="$NOTES_FILE" python3 - <<'PY'
+          import os
+          ver = os.environ["APP_VERSION"]
+          out = os.environ["NOTES_FILE"] if "NOTES_FILE" in os.environ else ""
+          if os.path.exists("CHANGELOG.md"):
+              lines = open("CHANGELOG.md", encoding="utf-8").read().splitlines()
+              start = next((i for i, l in enumerate(lines) if l.startswith(f"## [{ver}]") or l.startswith(f"## [v{ver}]")), -1)
+              if start != -1:
+                  end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## [")), len(lines))
+                  notes = "\n".join(lines[start + 1:end]).strip()
+                  if notes and out:
+                      open(out, "w", encoding="utf-8").write(notes + "\n")
+          PY
+
+          RELEASE_FLAGS=(--latest)
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            RELEASE_FLAGS=(--prerelease)
+          fi
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$DMG_PATH" --clobber
@@ -178,10 +177,10 @@ jobs:
             gh release create "$RELEASE_TAG" "$DMG_PATH" \
               --title "Now Playing AMZ ${RELEASE_TAG}" \
               --notes-file "$NOTES_FILE" \
-              --latest
+              "${RELEASE_FLAGS[@]}"
           else
             gh release create "$RELEASE_TAG" "$DMG_PATH" \
               --title "Now Playing AMZ ${RELEASE_TAG}" \
               --generate-notes \
-              --latest
+              "${RELEASE_FLAGS[@]}"
           fi
