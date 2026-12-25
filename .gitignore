@@ -1,0 +1,22 @@
+# Node
+bridge/node_modules/
+
+# Swift
+app/.build/
+app/.swiftpm/
+
+# Build & download caches
+dist/
+.cache/
+
+# Certificates, keys, and local secrets
+*.p12
+*.cer
+*.pem
+*.key
+*.certSigningRequest
+.env
+.env.*
+
+# macOS
+.DS_Store

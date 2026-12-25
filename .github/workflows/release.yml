@@ -1,0 +1,160 @@
+name: Build & Release macOS DMG
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish macOS DMG
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: bridge/package-lock.json
+
+      - name: Run bridge unit tests
+        working-directory: bridge
+        run: |
+          npm ci
+          npm test
+
+      - name: Resolve version and release tag
+        id: meta
+        run: |
+          PKG_VERSION="$(node -p "require('./bridge/package.json').version")"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            APP_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            RELEASE_TAG="v${PKG_VERSION}"
+            APP_VERSION="${PKG_VERSION}"
+          fi
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "dmg_path=dist/NowPlayingAMZ-${APP_VERSION}.dmg" >> "$GITHUB_OUTPUT"
+
+      - name: Check signing and notarization configuration
+        id: signing
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          if [[ -n "$APPLE_CERTIFICATE_P12" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$SIGN_IDENTITY" ]]; then
+            echo "can_sign=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_sign=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+            echo "can_notarize=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_notarize=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Import Apple Developer ID certificate
+        if: steps.signing.outputs.can_sign == 'true'
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ runner.temp }}-keychain-pass
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/app-signing.keychain-db"
+          CERT_PATH="${RUNNER_TEMP}/dev-id.p12"
+          G2_PATH="${RUNNER_TEMP}/DeveloperIDG2CA.cer"
+
+          echo -n "$APPLE_CERTIFICATE_P12" | base64 --decode -o "$CERT_PATH"
+          curl -fsSL -o "$G2_PATH" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security add-certificates -k "$KEYCHAIN_PATH" "$G2_PATH"
+          security import "$CERT_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH" "$G2_PATH"
+
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+      - name: Store notarytool credentials
+        if: steps.signing.outputs.can_sign == 'true' && steps.signing.outputs.can_notarize == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          xcrun notarytool store-credentials "NOTARY_PROFILE" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --keychain "${RUNNER_TEMP}/app-signing.keychain-db"
+
+      - name: Build signed (and notarized) Universal DMG
+        if: steps.signing.outputs.can_sign == 'true'
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+          NOTARY_PROFILE: NOTARY_PROFILE
+        run: |
+          if [[ "${{ steps.signing.outputs.can_notarize }}" == "true" ]]; then
+            ./scripts/release.sh
+          else
+            ./scripts/release.sh --skip-notarize
+          fi
+
+      - name: Build unsigned Universal DMG (fallback when signing secrets are not set)
+        if: steps.signing.outputs.can_sign != 'true'
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+        run: |
+          ./scripts/build-app.sh --universal
+          DMG_STAGING="$(mktemp -d)"
+          cp -R "dist/Now Playing AMZ.app" "$DMG_STAGING/"
+          ln -s /Applications "$DMG_STAGING/Applications"
+          hdiutil create \
+            -volname "Now Playing AMZ" \
+            -srcfolder "$DMG_STAGING" \
+            -ov \
+            -format UDZO \
+            "${{ steps.meta.outputs.dmg_path }}"
+          rm -rf "$DMG_STAGING"
+
+      - name: Publish DMG to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$DMG_PATH" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$DMG_PATH" \
+              --title "Now Playing AMZ ${RELEASE_TAG}" \
+              --generate-notes \
+              --latest
+          fi
