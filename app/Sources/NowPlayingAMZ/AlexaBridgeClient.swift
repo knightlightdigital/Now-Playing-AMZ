@@ -56,6 +56,7 @@ final class AlexaBridgeClient: ObservableObject {
     private var volumeSyncHoldUntil: Date = .distantPast
     private var lastProgressSyncDate: Date = Date()
     private var syncedProgressSeconds: Int = 0
+    private var lastTrackEndRefreshKey: String?
 
     private static let cookieRefreshInterval: TimeInterval = 4 * 24 * 60 * 60
 
@@ -450,10 +451,10 @@ final class AlexaBridgeClient: ObservableObject {
 
         case .mediaChange(let serial):
             lastActiveSerial = serial
-            scheduleDeviceAndParentGroupRefresh(serial, delayMs: 450)
+            scheduleDeviceAndParentGroupRefresh(serial, delayMs: 400, followUpDelayMs: 1600)
 
         case .mediaQueueChange(let serial):
-            scheduleDeviceAndParentGroupRefresh(serial, delayMs: 600)
+            scheduleDeviceAndParentGroupRefresh(serial, delayMs: 500, followUpDelayMs: 1600)
 
         case .mediaProgressChange(let serial, let progressMs, let lengthMs):
             if let existing = playerBySerial[serial] {
@@ -530,20 +531,38 @@ final class AlexaBridgeClient: ObservableObject {
         }
     }
 
-    private func scheduleDeviceAndParentGroupRefresh(_ serialNumber: String, delayMs: UInt64) {
-        scheduleDeviceRefresh(serialNumber, delayMs: delayMs)
+    private func scheduleDeviceAndParentGroupRefresh(
+        _ serialNumber: String,
+        delayMs: UInt64,
+        followUpDelayMs: UInt64? = nil
+    ) {
+        scheduleDeviceRefresh(serialNumber, delayMs: delayMs, followUpDelayMs: followUpDelayMs)
         for dev in rawDevices where dev.isGroup && dev.clusterMembers.contains(serialNumber) {
-            scheduleDeviceRefresh(dev.serialNumber, delayMs: delayMs)
+            scheduleDeviceRefresh(dev.serialNumber, delayMs: delayMs, followUpDelayMs: followUpDelayMs)
         }
     }
 
-    private func scheduleDeviceRefresh(_ serialNumber: String, delayMs: UInt64) {
+    private func scheduleDeviceRefresh(
+        _ serialNumber: String,
+        delayMs: UInt64,
+        followUpDelayMs: UInt64? = nil
+    ) {
         deviceRefreshTasks[serialNumber]?.cancel()
         deviceRefreshTasks[serialNumber] = Task { [weak self] in
+            let initialTitle = self?.playerBySerial[serialNumber]?.title
             try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             guard !Task.isCancelled, let self else { return }
-            self.deviceRefreshTasks.removeValue(forKey: serialNumber)
             await self.refreshSingleDevice(serialNumber, emit: true)
+
+            if let followUp = followUpDelayMs, followUp > delayMs {
+                let updatedTitle = self.playerBySerial[serialNumber]?.title
+                if updatedTitle == initialTitle {
+                    try? await Task.sleep(nanoseconds: (followUp - delayMs) * 1_000_000)
+                    guard !Task.isCancelled else { return }
+                    await self.refreshSingleDevice(serialNumber, emit: true)
+                }
+            }
+            self.deviceRefreshTasks.removeValue(forKey: serialNumber)
         }
     }
 
@@ -565,7 +584,7 @@ final class AlexaBridgeClient: ObservableObject {
                 let isPlaying = (self.nowPlaying?.state == .playing)
                 let delaySeconds: UInt64
                 if self.wsConnected {
-                    delaySeconds = isPlaying ? 30 : 60
+                    delaySeconds = isPlaying ? 8 : 20
                 } else {
                     delaySeconds = isPlaying ? 5 : 15
                 }
@@ -954,7 +973,21 @@ final class AlexaBridgeClient: ObservableObject {
                 guard let self else { break }
                 if let np = self.nowPlaying, np.state == .playing, np.durationSeconds > 0 {
                     let elapsed = Int(Date().timeIntervalSince(self.lastProgressSyncDate))
-                    self.displayProgressSeconds = min(np.durationSeconds, self.syncedProgressSeconds + max(0, elapsed))
+                    let nextSec = min(np.durationSeconds, self.syncedProgressSeconds + max(0, elapsed))
+                    self.displayProgressSeconds = nextSec
+
+                    // Proactively refresh right as a track finishes so natural transitions update immediately
+                    if nextSec >= np.durationSeconds {
+                        let trackKey = "\(np.deviceSerialNumber)|\(np.title ?? "")|\(np.durationSeconds)"
+                        if self.lastTrackEndRefreshKey != trackKey {
+                            self.lastTrackEndRefreshKey = trackKey
+                            self.scheduleDeviceAndParentGroupRefresh(
+                                np.deviceSerialNumber,
+                                delayMs: 800,
+                                followUpDelayMs: 2200
+                            )
+                        }
+                    }
                 }
             }
         }

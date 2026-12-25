@@ -43,6 +43,16 @@ final class AlexaPushClient: NSObject, URLSessionWebSocketDelegate {
     private var pongTimeoutTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
 
+    private var isDebugEnabled: Bool {
+        ProcessInfo.processInfo.environment["DEBUG_ALEXA_PUSH"] == "1"
+    }
+
+    private func debugLog(_ message: String) {
+        if isDebugEnabled {
+            fputs("[AlexaPush] \(message)\n", stderr)
+        }
+    }
+
     override init() {
         super.init()
         let config = URLSessionConfiguration.ephemeral
@@ -229,6 +239,7 @@ final class AlexaPushClient: NSObject, URLSessionWebSocketDelegate {
 
     private func handleIncomingFrame(_ data: Data, on task: URLSessionWebSocketTask) async {
         let parsed = Self.parseIncomingMessage(data, variant: protocolVariant)
+        debugLog("frame(\(msgCounter)) bytes=\(data.count) service=\(parsed.service) proto=\(parsed.protocolName ?? "-") pong=\(parsed.isPong) cmd=\(parsed.command ?? "-")")
 
         if msgCounter == 0 {
             if let detected = parsed.protocolName, let variant = ProtocolVariant(rawValue: detected) {
@@ -685,21 +696,46 @@ final class AlexaPushClient: NSObject, URLSessionWebSocketDelegate {
             }
 
             if let payloadStr = payloadString?.trimmingCharacters(in: .whitespacesAndNewlines),
-               let outerData = payloadStr.data(using: .utf8),
-               let outerJSON = try? JSONSerialization.jsonObject(with: outerData) as? [String: Any],
-               let cmd = outerJSON["command"] as? String {
+               let (cmd, inner) = extractCommandJSON(from: payloadStr) {
                 result.command = cmd
-                if let innerDict = outerJSON["payload"] as? [String: Any] {
-                    result.payload = innerDict
-                } else if let innerStr = outerJSON["payload"] as? String,
-                          let innerData = innerStr.data(using: .utf8),
-                          let innerDict = try? JSONSerialization.jsonObject(with: innerData) as? [String: Any] {
-                    result.payload = innerDict
+                result.payload = inner
+                return result
+            }
+        }
+
+        // Resilient fallback: if a FABE frame carries a {"command":...} JSON payload
+        // with slightly different header/subchannel framing, extract it directly.
+        if result.command == nil, data.count > 28 {
+            let searchSlice = data.subdata(in: 24..<(data.count - 4))
+            if let text = String(data: searchSlice, encoding: .utf8),
+               let range = text.range(of: #"{"command":"#) {
+                let candidate = String(text[range.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let (cmd, inner) = extractCommandJSON(from: candidate) {
+                    result.command = cmd
+                    result.payload = inner
                 }
             }
         }
 
         return result
+    }
+
+    private static func extractCommandJSON(from jsonString: String) -> (String, [String: Any])? {
+        guard let outerData = jsonString.data(using: .utf8),
+              let outerJSON = try? JSONSerialization.jsonObject(with: outerData) as? [String: Any],
+              let cmd = outerJSON["command"] as? String
+        else {
+            return nil
+        }
+        if let innerDict = outerJSON["payload"] as? [String: Any] {
+            return (cmd, innerDict)
+        }
+        if let innerStr = outerJSON["payload"] as? String,
+           let innerData = innerStr.data(using: .utf8),
+           let innerDict = try? JSONSerialization.jsonObject(with: innerData) as? [String: Any] {
+            return (cmd, innerDict)
+        }
+        return nil
     }
 
     static func mapCommandToEvent(command: String, payload: [String: Any]) -> AlexaPushEvent? {
