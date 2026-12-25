@@ -1,6 +1,6 @@
 {
   "name": "now-playing-amz-bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Local Alexa Now Playing bridge using alexa-remote2",

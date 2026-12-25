@@ -150,8 +150,35 @@ jobs:
           APP_VERSION: ${{ steps.meta.outputs.app_version }}
           DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
         run: |
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          rm -f "$NOTES_FILE"
+          NOTES_FILE="$NOTES_FILE" node -e '
+            const fs = require("fs");
+            const ver = process.env.APP_VERSION;
+            const lines = fs.existsSync("CHANGELOG.md")
+              ? fs.readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/)
+              : [];
+            const start = lines.findIndex(
+              (l) => l.startsWith(`## [${ver}]`) || l.startsWith(`## [v${ver}]`)
+            );
+            if (start !== -1) {
+              let end = lines.findIndex((l, i) => i > start && l.startsWith("## ["));
+              if (end === -1) end = lines.length;
+              const notes = lines.slice(start + 1, end).join("\n").trim();
+              if (notes) fs.writeFileSync(process.env.NOTES_FILE, notes + "\n");
+            }
+          '
+
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$DMG_PATH" --clobber
+            if [[ -s "$NOTES_FILE" ]]; then
+              gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE"
+            fi
+          elif [[ -s "$NOTES_FILE" ]]; then
+            gh release create "$RELEASE_TAG" "$DMG_PATH" \
+              --title "Now Playing AMZ ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE" \
+              --latest
           else
             gh release create "$RELEASE_TAG" "$DMG_PATH" \
               --title "Now Playing AMZ ${RELEASE_TAG}" \

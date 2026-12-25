@@ -292,6 +292,9 @@ export class AlexaService extends EventEmitter {
   selectDevice(serialNumber) {
     if (!serialNumber || serialNumber === 'auto') {
       this.selectedSerial = 'auto';
+      if (this.status === 'connected') {
+        this._pollPlayers();
+      }
     } else {
       this.selectedSerial = String(serialNumber);
       this._refreshSingleDevice(this.selectedSerial);
@@ -497,18 +500,18 @@ export class AlexaService extends EventEmitter {
         existing.updatedAt = new Date().toISOString();
         this._emitState();
       }
-      this._scheduleDeviceRefresh(serial, 500);
+      this._scheduleDeviceAndParentGroupRefresh(serial, 500);
     });
 
     alexa.on('ws-media-change', (evt) => {
       if (this.alexa !== alexa || !evt?.deviceSerialNumber) return;
       this.lastActiveSerial = evt.deviceSerialNumber;
-      this._scheduleDeviceRefresh(evt.deviceSerialNumber, 450);
+      this._scheduleDeviceAndParentGroupRefresh(evt.deviceSerialNumber, 450);
     });
 
     alexa.on('ws-media-queue-change', (evt) => {
       if (this.alexa !== alexa || !evt?.deviceSerialNumber) return;
-      this._scheduleDeviceRefresh(evt.deviceSerialNumber, 600);
+      this._scheduleDeviceAndParentGroupRefresh(evt.deviceSerialNumber, 600);
     });
 
     alexa.on('ws-media-progress-change', (evt) => {
@@ -612,12 +615,16 @@ export class AlexaService extends EventEmitter {
           ? this.devices.filter((d) => d.serialNumber === this.selectedSerial)
           : this.devices.filter((d) => d.online);
 
-      // Query up to 8 online speakers concurrently in small batches alongside real device volumes
-      const batch = targetDevices.slice(0, 8);
-      await Promise.all([
-        this._fetchAllDeviceVolumes(false),
-        ...batch.map((dev) => this._refreshSingleDevice(dev.serialNumber, false)),
-      ]);
+      // Query all online speakers (including speaker groups) in concurrent batches alongside real device volumes
+      const batchSize = 8;
+      const volumesPromise = this._fetchAllDeviceVolumes(false);
+      for (let i = 0; i < targetDevices.length; i += batchSize) {
+        const batch = targetDevices.slice(i, i + batchSize);
+        await Promise.all(
+          batch.map((dev) => this._refreshSingleDevice(dev.serialNumber, false))
+        );
+      }
+      await volumesPromise;
       this._emitState();
     } finally {
       this.isPolling = false;
@@ -751,6 +758,23 @@ export class AlexaService extends EventEmitter {
       this.volumeRefreshTimer = null;
       this._fetchAllDeviceVolumes(true);
     }, delayMs);
+  }
+
+  _getParentGroupSerials(memberSerial) {
+    const parents = [];
+    for (const dev of this.devices) {
+      if (dev.isGroup && Array.isArray(dev.clusterMembers) && dev.clusterMembers.includes(memberSerial)) {
+        parents.push(dev.serialNumber);
+      }
+    }
+    return parents;
+  }
+
+  _scheduleDeviceAndParentGroupRefresh(serialNumber, delayMs = 500) {
+    this._scheduleDeviceRefresh(serialNumber, delayMs);
+    for (const groupSerial of this._getParentGroupSerials(serialNumber)) {
+      this._scheduleDeviceRefresh(groupSerial, delayMs);
+    }
   }
 
   _scheduleDeviceRefresh(serialNumber, delayMs = 500) {
