@@ -419,12 +419,14 @@ final class AlexaBridgeClient: ObservableObject {
             if audioState == "PLAYING" {
                 lastActiveSerial = serial
             }
-            if let existing = playerBySerial[serial] {
+            // Optimistically update PLAYING / INTERRUPTED immediately; for FINISHED, let the
+            // short refresh confirm whether playback stopped or transitioned to the next track
+            // so the menu bar doesn't flicker blank between songs.
+            if audioState != "FINISHED", let existing = playerBySerial[serial] {
                 let mappedState: PlaybackState
                 switch audioState {
                 case "PLAYING": mappedState = .playing
                 case "INTERRUPTED": mappedState = .paused
-                case "FINISHED": mappedState = .idle
                 default: mappedState = existing.state
                 }
                 playerBySerial[serial] = NowPlaying(
@@ -447,7 +449,7 @@ final class AlexaBridgeClient: ObservableObject {
                 )
                 publishState()
             }
-            scheduleDeviceAndParentGroupRefresh(serial, delayMs: 500)
+            scheduleDeviceAndParentGroupRefresh(serial, delayMs: 500, followUpDelayMs: 2000)
 
         case .mediaChange(let serial):
             lastActiveSerial = serial
@@ -555,8 +557,11 @@ final class AlexaBridgeClient: ObservableObject {
             await self.refreshSingleDevice(serialNumber, emit: true)
 
             if let followUp = followUpDelayMs, followUp > delayMs {
-                let updatedTitle = self.playerBySerial[serialNumber]?.title
-                if updatedTitle == initialTitle {
+                let updated = self.playerBySerial[serialNumber]
+                let needsFollowUp = (updated?.title == initialTitle)
+                    || (updated?.state == .idle)
+                    || (updated?.title == nil)
+                if needsFollowUp {
                     try? await Task.sleep(nanoseconds: (followUp - delayMs) * 1_000_000)
                     guard !Task.isCancelled else { return }
                     await self.refreshSingleDevice(serialNumber, emit: true)
