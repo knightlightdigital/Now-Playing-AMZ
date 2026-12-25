@@ -146,7 +146,7 @@ struct PopoverView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Connect your Alexa account")
                     .font(.subheadline.weight(.semibold))
-                Text("Opens a local Amazon login page in your browser. Credentials stay on your Mac.")
+                Text("Sign in with your Amazon account in a secure window. Credentials are stored in your macOS Keychain.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -187,13 +187,13 @@ struct PopoverView: View {
             ProgressView()
             Text("Waiting for Amazon Sign-In…")
                 .font(.subheadline.weight(.semibold))
-            Text("Complete login in the browser tab that opened. This popover will update automatically once signed in.")
+            Text("Complete login in the Amazon sign-in window that opened. This popover will update automatically once signed in.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
 
             HStack(spacing: 8) {
-                Button("Open Login Page") {
+                Button("Show Sign-In Window") {
                     client.openLoginPage()
                 }
                 .buttonStyle(.borderedProminent)

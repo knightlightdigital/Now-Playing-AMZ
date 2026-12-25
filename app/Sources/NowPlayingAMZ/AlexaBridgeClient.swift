@@ -2,9 +2,11 @@ import AppKit
 import Foundation
 import SwiftUI
 
+/// Native in-process Alexa state store, auth coordinator, and adaptive poller.
+/// (Keeps the `AlexaBridgeClient` symbol name for drop-in UI compatibility.)
 @MainActor
 final class AlexaBridgeClient: ObservableObject {
-    @Published var status: ConnectionStatus = .bridgeStarting
+    @Published var status: ConnectionStatus = .connecting
     @Published var errorMessage: String?
     @Published var proxyUrl: String?
     @Published var wsConnected: Bool = false
@@ -28,18 +30,42 @@ final class AlexaBridgeClient: ObservableObject {
         didSet { UserDefaults.standard.set(maxMenuBarChars, forKey: "maxMenuBarChars") }
     }
 
-    private let processManager: BridgeProcessManager
-    private var sseTask: Task<Void, Never>?
+    private let authStore: KeychainAuthStore
+    private let authManager: AlexaAuthManager
+    private let apiClient: AlexaAPIClient
+    private let loginWindowController: AmazonLoginWindowController
+
+    private var credentials: AlexaCredentials?
+    private var rawDevices: [AlexaDevice] = []
+    private var playerBySerial: [String: NowPlaying] = [:]
+    private var volumeBySerial: [String: DeviceVolume] = [:]
+    private var volumeCommandHoldUntil: [String: Date] = [:]
+    private var lastActiveSerial: String?
+
+    private var pollTask: Task<Void, Never>?
     private var progressTask: Task<Void, Never>?
     private var volumeDebounceTask: Task<Void, Never>?
+    private var volumeReconcileTask: Task<Void, Never>?
+    private var isPollingPlayers = false
+    private var isRefreshingSession = false
+
     private var lastSentVolume: Int?
     private var lastVolumeDeviceSerial: String?
     private var volumeSyncHoldUntil: Date = .distantPast
     private var lastProgressSyncDate: Date = Date()
     private var syncedProgressSeconds: Int = 0
 
-    init(port: Int = 48731) {
-        self.processManager = BridgeProcessManager(port: port)
+    private static let cookieRefreshInterval: TimeInterval = 4 * 24 * 60 * 60
+
+    init(
+        authStore: KeychainAuthStore = KeychainAuthStore(),
+        authManager: AlexaAuthManager = AlexaAuthManager(),
+        apiClient: AlexaAPIClient = AlexaAPIClient()
+    ) {
+        self.authStore = authStore
+        self.authManager = authManager
+        self.apiClient = apiClient
+        self.loginWindowController = AmazonLoginWindowController()
 
         let savedRegion = UserDefaults.standard.string(forKey: "selectedRegion")
             .flatMap(AmazonRegion.init(rawValue:)) ?? .us
@@ -56,24 +82,16 @@ final class AlexaBridgeClient: ObservableObject {
     func start() {
         startProgressTimer()
         Task {
-            status = .bridgeStarting
-            errorMessage = nil
-            let ready = await processManager.startIfNeeded()
-            if !ready {
-                status = .bridgeUnavailable
-                errorMessage = processManager.lastError ?? "Could not start local Alexa bridge."
-                return
-            }
-            await fetchState()
-            startEventStream()
+            await bootFromKeychain()
         }
     }
 
     func shutdown() {
-        sseTask?.cancel()
+        pollTask?.cancel()
         progressTask?.cancel()
         volumeDebounceTask?.cancel()
-        processManager.stop()
+        volumeReconcileTask?.cancel()
+        loginWindowController.close()
     }
 
     // MARK: - Menu bar computed properties
@@ -118,75 +136,91 @@ final class AlexaBridgeClient: ObservableObject {
         return String(raw[..<endIndex]).trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    // MARK: - Actions
+    // MARK: - Authentication Actions
 
     func startAmazonLogin() {
-        Task {
-            isBusy = true
-            defer { isBusy = false }
-            do {
-                let preferredLocale = Locale.preferredLanguages.first ?? Locale.current.identifier
-                let body: [String: Any] = [
-                    "amazonPage": selectedRegion.rawValue,
-                    "locale": preferredLocale,
-                ]
-                let data = try await post(path: "auth/start", body: body)
-                let decoded = try JSONDecoder().decode(AuthStartResponse.self, from: data)
-                if let snap = decoded.state {
-                    applySnapshot(snap)
+        pollTask?.cancel()
+        errorMessage = nil
+        isBusy = true
+
+        do {
+            let preferredLocale = Locale.preferredLanguages.first ?? Locale.current.identifier
+            let oauthSession = try authManager.prepareOAuthSession(
+                amazonPage: selectedRegion.rawValue,
+                preferredLocale: preferredLocale
+            )
+            status = .authenticating
+            isBusy = false
+
+            loginWindowController.present(oauthSession: oauthSession) { [weak self] result in
+                guard let self else { return }
+                Task { @MainActor in
+                    await self.handleWebViewAuthResult(result, oauthSession: oauthSession)
                 }
-                if let urlStr = decoded.proxyUrl ?? proxyUrl, let url = URL(string: urlStr) {
-                    NSWorkspace.shared.open(url)
-                }
-            } catch {
-                errorMessage = error.localizedDescription
             }
+        } catch {
+            isBusy = false
+            status = .error
+            errorMessage = error.localizedDescription
         }
     }
 
     func openLoginPage() {
-        if let urlStr = proxyUrl, let url = URL(string: urlStr) {
-            NSWorkspace.shared.open(url)
-        }
+        loginWindowController.bringToFront()
     }
 
     func logout() {
-        Task {
-            isBusy = true
-            defer { isBusy = false }
-            do {
-                _ = try await post(path: "auth/logout", body: [:])
-                await fetchState()
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
+        pollTask?.cancel()
+        volumeDebounceTask?.cancel()
+        volumeReconcileTask?.cancel()
+        loginWindowController.close()
+
+        authStore.clear()
+        credentials = nil
+        apiClient.updateCredentials(nil)
+
+        rawDevices = []
+        devices = []
+        playerBySerial = [:]
+        volumeBySerial = [:]
+        volumeCommandHoldUntil = [:]
+        selectedSerial = "auto"
+        lastActiveSerial = nil
+        nowPlaying = nil
+        wsConnected = false
+        proxyUrl = nil
+        errorMessage = nil
+        status = .unauthenticated
+        syncProgressAndSlider(for: nil)
     }
 
+    // MARK: - Playback & Device Actions
+
     func selectDevice(_ serialNumber: String) {
-        selectedSerial = serialNumber
+        selectedSerial = serialNumber.isEmpty ? "auto" : serialNumber
+        publishState()
+
+        guard status == .connected else { return }
         Task {
-            do {
-                let data = try await post(path: "device/select", body: ["serialNumber": serialNumber])
-                let snap = try JSONDecoder().decode(BridgeSnapshot.self, from: data)
-                applySnapshot(snap)
-            } catch {
-                errorMessage = error.localizedDescription
+            if selectedSerial == "auto" {
+                await pollPlayers()
+            } else {
+                await refreshSingleDevice(selectedSerial, emit: true)
             }
         }
     }
 
     func togglePlayPause() {
-        let cmd = (nowPlaying?.state == .playing) ? "pause" : "play"
-        sendPlaybackCommand(cmd)
+        let cmd: AlexaTransportCommand = (nowPlaying?.state == .playing) ? .pause : .play
+        sendTransport(cmd)
     }
 
     func nextTrack() {
-        sendPlaybackCommand("next")
+        sendTransport(.next)
     }
 
     func previousTrack() {
-        sendPlaybackCommand("previous")
+        sendTransport(.previous)
     }
 
     func setVolume(_ level: Double, immediate: Bool = false) {
@@ -213,6 +247,283 @@ final class AlexaBridgeClient: ObservableObject {
         }
     }
 
+    func refreshNow() {
+        guard status == .connected else { return }
+        Task {
+            isBusy = true
+            defer { isBusy = false }
+            await fetchDevices()
+            await pollPlayers()
+        }
+    }
+
+    // MARK: - Boot & Auth Helpers
+
+    private func bootFromKeychain() async {
+        guard let saved = authStore.load() else {
+            status = .unauthenticated
+            return
+        }
+
+        status = .connecting
+        errorMessage = nil
+        if let region = AmazonRegion(rawValue: saved.amazonPage) {
+            selectedRegion = region
+        }
+
+        var activeCreds = saved
+        if Date().timeIntervalSince(saved.tokenDate) >= Self.cookieRefreshInterval {
+            do {
+                activeCreds = try await authManager.refreshSession(saved)
+                authStore.save(activeCreds)
+            } catch {
+                // Fall through and try existing cookies first; if 401 we'll prompt sign-in
+            }
+        }
+
+        credentials = activeCreds
+        apiClient.updateCredentials(activeCreds)
+
+        do {
+            try await connectAndLoadInitialState()
+        } catch AlexaAPIError.unauthorized {
+            if await attemptSessionRefresh() {
+                do {
+                    try await connectAndLoadInitialState()
+                    return
+                } catch {
+                    handleExpiredSession()
+                    return
+                }
+            }
+            handleExpiredSession()
+        } catch {
+            status = .error
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func handleWebViewAuthResult(
+        _ result: Result<(code: String, cookies: [HTTPCookie]), Error>,
+        oauthSession: AlexaOAuthSession
+    ) async {
+        switch result {
+        case .failure(let error):
+            if case AlexaAuthError.cancelled = error {
+                status = .unauthenticated
+                errorMessage = nil
+            } else {
+                status = .error
+                errorMessage = error.localizedDescription
+            }
+        case .success(let payload):
+            status = .connecting
+            errorMessage = nil
+            isBusy = true
+            defer { isBusy = false }
+
+            do {
+                let creds = try await authManager.completeAuthorization(
+                    authorizationCode: payload.code,
+                    oauthSession: oauthSession,
+                    webViewCookies: payload.cookies
+                )
+                authStore.save(creds)
+                credentials = creds
+                apiClient.updateCredentials(creds)
+                if let region = AmazonRegion(rawValue: creds.amazonPage) {
+                    selectedRegion = region
+                }
+                try await connectAndLoadInitialState()
+            } catch {
+                status = .error
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func connectAndLoadInitialState() async throws {
+        let fetched = try await apiClient.fetchDevices()
+        rawDevices = fetched
+        status = .connected
+        errorMessage = nil
+        publishState()
+
+        await pollPlayers()
+        startPollingLoop()
+    }
+
+    private func attemptSessionRefresh() async -> Bool {
+        guard !isRefreshingSession, let current = credentials else { return false }
+        isRefreshingSession = true
+        defer { isRefreshingSession = false }
+
+        do {
+            let refreshed = try await authManager.refreshSession(current)
+            authStore.save(refreshed)
+            credentials = refreshed
+            apiClient.updateCredentials(refreshed)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func handleExpiredSession() {
+        pollTask?.cancel()
+        status = .unauthenticated
+        errorMessage = "Amazon session expired. Please sign in again."
+    }
+
+    // MARK: - Polling & Device Sync
+
+    private func startPollingLoop() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            var tickCount = 0
+            while !Task.isCancelled {
+                guard let self else { break }
+                let delaySeconds: UInt64 = (self.nowPlaying?.state == .playing) ? 5 : 15
+                try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+                guard !Task.isCancelled, self.status == .connected else { break }
+
+                tickCount += 1
+                // Refresh device list periodically (~every 20 ticks)
+                if tickCount % 20 == 0 {
+                    await self.fetchDevices()
+                }
+                await self.pollPlayers()
+            }
+        }
+    }
+
+    private func fetchDevices() async {
+        do {
+            rawDevices = try await withAuthRetry {
+                try await self.apiClient.fetchDevices()
+            }
+            publishState()
+        } catch AlexaAPIError.unauthorized {
+            handleExpiredSession()
+        } catch {
+            // Keep existing device list on transient failure
+        }
+    }
+
+    private func pollPlayers() async {
+        guard status == .connected, !isPollingPlayers else { return }
+        isPollingPlayers = true
+        defer { isPollingPlayers = false }
+
+        let targets: [AlexaDevice]
+        if selectedSerial != "auto" {
+            targets = rawDevices.filter { $0.serialNumber == selectedSerial }
+        } else {
+            targets = rawDevices.filter(\.online)
+        }
+
+        async let volumesTask: Void = fetchAllDeviceVolumes(emit: false)
+
+        await withTaskGroup(of: Void.self) { group in
+            for device in targets {
+                group.addTask { [weak self] in
+                    await self?.refreshSingleDevice(device.serialNumber, emit: false)
+                }
+            }
+        }
+
+        await volumesTask
+        publishState()
+    }
+
+    private func refreshSingleDevice(_ serialNumber: String, emit: Bool) async {
+        guard let device = rawDevices.first(where: { $0.serialNumber == serialNumber }) else { return }
+        do {
+            var parsed = try await withAuthRetry {
+                try await self.apiClient.fetchPlayerInfo(for: device)
+            }
+            let now = Date()
+            let holdUntil = volumeCommandHoldUntil[serialNumber] ?? .distantPast
+            if !device.isGroup, let vol = parsed.volume, now >= holdUntil, volumeBySerial[serialNumber] == nil {
+                volumeBySerial[serialNumber] = DeviceVolume(volume: vol, muted: parsed.muted, updatedAt: now)
+            }
+            let resolved = resolveDeviceVolume(device: device, fallbackPlayer: parsed)
+            parsed = NowPlaying(
+                deviceSerialNumber: parsed.deviceSerialNumber,
+                deviceName: parsed.deviceName,
+                state: parsed.state,
+                title: parsed.title,
+                artist: parsed.artist,
+                album: parsed.album,
+                provider: parsed.provider,
+                artUrl: parsed.artUrl,
+                volume: resolved.volume,
+                muted: resolved.muted,
+                progressSeconds: parsed.progressSeconds,
+                durationSeconds: parsed.durationSeconds,
+                canPlayPause: parsed.canPlayPause,
+                canNext: parsed.canNext,
+                canPrevious: parsed.canPrevious,
+                updatedAt: parsed.updatedAt
+            )
+            playerBySerial[serialNumber] = parsed
+            if parsed.state == .playing {
+                lastActiveSerial = serialNumber
+            }
+            if emit {
+                publishState()
+            }
+        } catch AlexaAPIError.unauthorized {
+            handleExpiredSession()
+        } catch {
+            // Ignore transient per-device error
+        }
+    }
+
+    private func fetchAllDeviceVolumes(emit: Bool) async {
+        do {
+            let parsedVolumes = try await withAuthRetry {
+                try await self.apiClient.fetchAllDeviceVolumes()
+            }
+            let now = Date()
+            let isoNow = AlexaParser.isoNow()
+            for (serial, entry) in parsedVolumes {
+                let holdUntil = volumeCommandHoldUntil[serial] ?? .distantPast
+                if now < holdUntil { continue }
+                volumeBySerial[serial] = entry
+                if let existing = playerBySerial[serial] {
+                    playerBySerial[serial] = NowPlaying(
+                        deviceSerialNumber: existing.deviceSerialNumber,
+                        deviceName: existing.deviceName,
+                        state: existing.state,
+                        title: existing.title,
+                        artist: existing.artist,
+                        album: existing.album,
+                        provider: existing.provider,
+                        artUrl: existing.artUrl,
+                        volume: entry.volume,
+                        muted: entry.muted,
+                        progressSeconds: existing.progressSeconds,
+                        durationSeconds: existing.durationSeconds,
+                        canPlayPause: existing.canPlayPause,
+                        canNext: existing.canNext,
+                        canPrevious: existing.canPrevious,
+                        updatedAt: isoNow
+                    )
+                }
+            }
+            if emit {
+                publishState()
+            }
+        } catch AlexaAPIError.unauthorized {
+            handleExpiredSession()
+        } catch {
+            // Non-fatal
+        }
+    }
+
+    // MARK: - Playback & Volume Commands
+
     private var activeVolumeSerial: String? {
         if selectedSerial != "auto" {
             return selectedSerial
@@ -223,141 +534,204 @@ final class AlexaBridgeClient: ObservableObject {
         return nil
     }
 
+    private func resolveTargetDevice(preferredSerial: String? = nil) -> AlexaDevice? {
+        let active = AlexaParser.selectActiveNowPlaying(
+            playerBySerial: playerBySerial,
+            devices: rawDevices,
+            preferredSerial: preferredSerial ?? selectedSerial,
+            lastActiveSerial: lastActiveSerial
+        )
+        let targetSerial = preferredSerial ?? active?.deviceSerialNumber
+        guard let serial = targetSerial else { return nil }
+        return rawDevices.first(where: { $0.serialNumber == serial })
+    }
+
+    private func sendTransport(_ command: AlexaTransportCommand) {
+        guard status == .connected, let device = resolveTargetDevice() else { return }
+        let serial = device.serialNumber
+
+        Task {
+            do {
+                try await withAuthRetry {
+                    try await self.apiClient.sendTransportCommand(command, to: device)
+                }
+
+                // Optimistic local state update
+                if let current = playerBySerial[serial] {
+                    let nextState: PlaybackState
+                    switch command {
+                    case .play: nextState = .playing
+                    case .pause: nextState = .paused
+                    default: nextState = current.state
+                    }
+                    playerBySerial[serial] = NowPlaying(
+                        deviceSerialNumber: current.deviceSerialNumber,
+                        deviceName: current.deviceName,
+                        state: nextState,
+                        title: current.title,
+                        artist: current.artist,
+                        album: current.album,
+                        provider: current.provider,
+                        artUrl: current.artUrl,
+                        volume: current.volume,
+                        muted: current.muted,
+                        progressSeconds: current.progressSeconds,
+                        durationSeconds: current.durationSeconds,
+                        canPlayPause: current.canPlayPause,
+                        canNext: current.canNext,
+                        canPrevious: current.canPrevious,
+                        updatedAt: AlexaParser.isoNow()
+                    )
+                    publishState()
+                }
+
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                await refreshSingleDevice(serial, emit: true)
+                if command == .next || command == .previous {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    await refreshSingleDevice(serial, emit: true)
+                }
+            } catch AlexaAPIError.unauthorized {
+                handleExpiredSession()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
     private func commitVolume(_ clamped: Int, for serial: String?) {
         lastSentVolume = clamped
         lastVolumeDeviceSerial = serial
         volumeSyncHoldUntil = Date().addingTimeInterval(2.5)
-        sendPlaybackCommand("volume", value: clamped)
-    }
 
-    func refreshNow() {
+        guard status == .connected, let device = resolveTargetDevice(preferredSerial: serial) else { return }
+        let targetSerial = device.serialNumber
+        let holdUntil = Date().addingTimeInterval(2.5)
+        volumeCommandHoldUntil[targetSerial] = holdUntil
+        if device.isGroup {
+            for member in device.clusterMembers {
+                volumeCommandHoldUntil[member] = holdUntil
+            }
+        }
+
         Task {
-            isBusy = true
-            defer { isBusy = false }
             do {
-                let data = try await post(path: "refresh", body: [:])
-                let snap = try JSONDecoder().decode(BridgeSnapshot.self, from: data)
-                applySnapshot(snap)
+                try await withAuthRetry {
+                    try await self.apiClient.sendAbsoluteVolume(clamped, to: device)
+                }
+                let now = Date()
+                let entry = DeviceVolume(volume: clamped, muted: clamped == 0, updatedAt: now)
+                volumeBySerial[targetSerial] = entry
+                if device.isGroup {
+                    for member in device.clusterMembers {
+                        volumeBySerial[member] = entry
+                    }
+                }
+                publishState()
+
+                volumeReconcileTask?.cancel()
+                volumeReconcileTask = Task { [weak self = self] in
+                    try? await Task.sleep(nanoseconds: 2_600_000_000)
+                    guard !Task.isCancelled else { return }
+                    await self?.fetchAllDeviceVolumes(emit: true)
+                }
+            } catch AlexaAPIError.unauthorized {
+                handleExpiredSession()
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
     }
 
-    // MARK: - Networking
-
-    private func sendPlaybackCommand(_ command: String, value: Int? = nil) {
-        Task {
-            var body: [String: Any] = ["command": command]
-            if let value { body["value"] = value }
-            if selectedSerial != "auto" {
-                body["serialNumber"] = selectedSerial
-            } else if let serial = nowPlaying?.deviceSerialNumber, !serial.isEmpty {
-                body["serialNumber"] = serial
-            }
-            do {
-                let data = try await post(path: "playback/command", body: body)
-                let snap = try JSONDecoder().decode(BridgeSnapshot.self, from: data)
-                applySnapshot(snap)
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func fetchState() async {
+    private func withAuthRetry<T>(_ operation: () async throws -> T) async throws -> T {
         do {
-            let url = processManager.baseURL.appendingPathComponent("state")
-            let (data, _) = try await URLSession.shared.data(from: url)
-            let snap = try JSONDecoder().decode(BridgeSnapshot.self, from: data)
-            applySnapshot(snap)
-        } catch {
-            // Keep existing status if transient
-        }
-    }
-
-    private func post(path: String, body: [String: Any]) async throws -> Data {
-        var req = URLRequest(url: processManager.baseURL.appendingPathComponent(path))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 15
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await URLSession.shared.data(for: req)
-        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let errStr = obj["error"] as? String {
-                throw NSError(domain: "NowPlayingAMZ", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: errStr])
+            return try await operation()
+        } catch AlexaAPIError.unauthorized {
+            if await attemptSessionRefresh() {
+                return try await operation()
             }
-            throw NSError(domain: "NowPlayingAMZ", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Bridge returned HTTP \(http.statusCode)"])
+            throw AlexaAPIError.unauthorized
         }
-        return data
     }
 
-    private func startEventStream() {
-        sseTask?.cancel()
-        sseTask = Task { [weak self] in
-            guard let self else { return }
-            var backoffNs: UInt64 = 1_000_000_000
-            while !Task.isCancelled {
-                do {
-                    var req = URLRequest(url: self.processManager.baseURL.appendingPathComponent("events"))
-                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    req.timeoutInterval = 300
+    // MARK: - State Publishing & Volume Resolution
 
-                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
-                    guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                        throw URLError(.badServerResponse)
-                    }
-
-                    backoffNs = 1_000_000_000
-
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { break }
-                        if line.hasPrefix("data: ") {
-                            let jsonStr = String(line.dropFirst(6))
-                            if let data = jsonStr.data(using: .utf8),
-                               let snap = try? JSONDecoder().decode(BridgeSnapshot.self, from: data) {
-                                self.applySnapshot(snap)
-                            }
-                        }
-                    }
-                } catch {
-                    if Task.isCancelled { break }
-                    try? await Task.sleep(nanoseconds: backoffNs)
-                    backoffNs = min(backoffNs * 2, 10_000_000_000)
-                }
+    private func resolveDeviceVolume(device: AlexaDevice, fallbackPlayer: NowPlaying?) -> (volume: Int?, muted: Bool) {
+        if let cached = volumeBySerial[device.serialNumber] {
+            return (cached.volume, cached.muted)
+        }
+        if device.isGroup && !device.clusterMembers.isEmpty {
+            let entries = device.clusterMembers.compactMap { volumeBySerial[$0] }
+            if !entries.isEmpty {
+                let avg = Int((Double(entries.reduce(0) { $0 + $1.volume }) / Double(entries.count)).rounded())
+                let allMuted = entries.allSatisfy(\.muted)
+                return (avg, allMuted)
             }
+            return (nil, false)
         }
+        if !device.isGroup, let vol = fallbackPlayer?.volume {
+            return (vol, fallbackPlayer?.muted ?? false)
+        }
+        return (nil, false)
     }
 
-    private func startProgressTimer() {
-        progressTask?.cancel()
-        progressTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let self else { break }
-                if let np = self.nowPlaying, np.state == .playing, np.durationSeconds > 0 {
-                    let elapsed = Int(Date().timeIntervalSince(self.lastProgressSyncDate))
-                    self.displayProgressSeconds = min(np.durationSeconds, self.syncedProgressSeconds + max(0, elapsed))
-                }
+    private func publishState() {
+        var resolvedNowPlaying = AlexaParser.selectActiveNowPlaying(
+            playerBySerial: playerBySerial,
+            devices: rawDevices,
+            preferredSerial: selectedSerial,
+            lastActiveSerial: lastActiveSerial
+        )
+
+        if let np = resolvedNowPlaying,
+           let dev = rawDevices.first(where: { $0.serialNumber == np.deviceSerialNumber }) {
+            let vol = resolveDeviceVolume(device: dev, fallbackPlayer: np)
+            if vol.volume != np.volume || vol.muted != np.muted {
+                resolvedNowPlaying = NowPlaying(
+                    deviceSerialNumber: np.deviceSerialNumber,
+                    deviceName: np.deviceName,
+                    state: np.state,
+                    title: np.title,
+                    artist: np.artist,
+                    album: np.album,
+                    provider: np.provider,
+                    artUrl: np.artUrl,
+                    volume: vol.volume,
+                    muted: vol.muted,
+                    progressSeconds: np.progressSeconds,
+                    durationSeconds: np.durationSeconds,
+                    canPlayPause: np.canPlayPause,
+                    canNext: np.canNext,
+                    canPrevious: np.canPrevious,
+                    updatedAt: np.updatedAt
+                )
             }
         }
-    }
 
-    private func applySnapshot(_ snap: BridgeSnapshot) {
-        status = snap.status
-        errorMessage = snap.error
-        proxyUrl = snap.proxyUrl
-        wsConnected = snap.wsConnected
-        devices = snap.devices
-        selectedSerial = snap.selectedSerial
-        nowPlaying = snap.nowPlaying
-
-        if let region = AmazonRegion(rawValue: snap.amazonPage) {
-            selectedRegion = region
+        devices = rawDevices.map { dev in
+            let player = playerBySerial[dev.serialNumber]
+            let vol = resolveDeviceVolume(device: dev, fallbackPlayer: player)
+            return AlexaDevice(
+                serialNumber: dev.serialNumber,
+                name: dev.name,
+                deviceFamily: dev.deviceFamily,
+                deviceType: dev.deviceType,
+                online: dev.online,
+                isGroup: dev.isGroup,
+                clusterMembers: dev.clusterMembers,
+                deviceOwnerCustomerId: dev.deviceOwnerCustomerId,
+                playbackState: player?.state ?? .idle,
+                currentTitle: player?.title,
+                volume: vol.volume
+            )
         }
 
-        if let np = snap.nowPlaying {
+        nowPlaying = resolvedNowPlaying
+        syncProgressAndSlider(for: resolvedNowPlaying)
+    }
+
+    private func syncProgressAndSlider(for np: NowPlaying?) {
+        if let np {
             syncedProgressSeconds = np.progressSeconds
             displayProgressSeconds = np.progressSeconds
             lastProgressSyncDate = Date()
@@ -384,6 +758,20 @@ final class AlexaBridgeClient: ObservableObject {
             lastVolumeDeviceSerial = nil
             lastSentVolume = nil
             volumeSyncHoldUntil = .distantPast
+        }
+    }
+
+    private func startProgressTimer() {
+        progressTask?.cancel()
+        progressTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self else { break }
+                if let np = self.nowPlaying, np.state == .playing, np.durationSeconds > 0 {
+                    let elapsed = Int(Date().timeIntervalSince(self.lastProgressSyncDate))
+                    self.displayProgressSeconds = min(np.durationSeconds, self.syncedProgressSeconds + max(0, elapsed))
+                }
+            }
         }
     }
 }

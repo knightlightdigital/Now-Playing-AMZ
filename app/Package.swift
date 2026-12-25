@@ -13,6 +13,11 @@ let package = Package(
         .executableTarget(
             name: "NowPlayingAMZ",
             path: "Sources/NowPlayingAMZ"
+        ),
+        .testTarget(
+            name: "NowPlayingAMZTests",
+            dependencies: ["NowPlayingAMZ"],
+            path: "Tests/NowPlayingAMZTests"
         )
     ]
 )
