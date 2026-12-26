@@ -3,6 +3,7 @@ import Foundation
 enum AlexaAPIError: LocalizedError {
     case notAuthenticated
     case unauthorized
+    case rateLimited
     case invalidURL
     case httpError(Int, String)
     case invalidJSON
@@ -13,6 +14,8 @@ enum AlexaAPIError: LocalizedError {
             return "Not connected to Alexa."
         case .unauthorized:
             return "Amazon session expired. Please sign in again."
+        case .rateLimited:
+            return "Amazon is temporarily rate-limiting requests. Try again in a moment."
         case .invalidURL:
             return "Invalid Alexa API URL."
         case .httpError(let code, let detail):
@@ -192,9 +195,22 @@ final class AlexaAPIClient {
             return try await requestJSON(path: path, method: method, body: body, isRetry: true)
         }
 
+        let bodyText = String(data: data, encoding: .utf8) ?? ""
+        let isThrottled = http.statusCode == 429
+            || bodyText.contains("ThrottlingException")
+            || bodyText.contains("Rate exceeded")
+            || bodyText.contains("Too many requests")
+
+        if isThrottled {
+            if !isRetry {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                return try await requestJSON(path: path, method: method, body: body, isRetry: true)
+            }
+            throw AlexaAPIError.rateLimited
+        }
+
         if !(200..<300).contains(http.statusCode) {
-            let text = String(data: data, encoding: .utf8)?.prefix(200) ?? ""
-            throw AlexaAPIError.httpError(http.statusCode, String(text))
+            throw AlexaAPIError.httpError(http.statusCode, String(bodyText.prefix(200)))
         }
 
         if data.isEmpty {

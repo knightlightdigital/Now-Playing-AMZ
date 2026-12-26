@@ -510,6 +510,7 @@ struct PopoverView: View {
                     .font(.caption2)
                     .foregroundStyle(.red)
                     .lineLimit(1)
+                    .help(err)
             } else {
                 Text(client.devices.isEmpty ? "Now Playing AMZ" : "\(client.devices.filter(\.online).count) speakers online")
                     .font(.caption2)

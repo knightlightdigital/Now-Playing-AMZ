@@ -9,6 +9,7 @@ enum AlexaPushEvent: Equatable {
     case mediaQueueChange(serialNumber: String)
     case mediaProgressChange(serialNumber: String, progressMs: Int, lengthMs: Int?)
     case volumeChange(serialNumber: String, volume: Int, isMuted: Bool)
+    case contentFocusChange(serialNumber: String)
 }
 
 /// Native Swift implementation of Amazon's Alexa WS-MQTT (`dp-gw-na`) real-time push protocol.
@@ -334,7 +335,9 @@ final class AlexaPushClient: NSObject, URLSessionWebSocketDelegate {
     private func sendBinary(_ data: Data, on task: URLSessionWebSocketTask) async {
         do {
             try await task.send(.data(data))
+            debugLog("sent bytes=\(data.count)")
         } catch {
+            debugLog("send error: \(error.localizedDescription)")
             if task === self.webSocketTask {
                 handleDisconnect(reason: error.localizedDescription)
             }
@@ -342,6 +345,7 @@ final class AlexaPushClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func handleDisconnect(reason: String?) {
+        debugLog("disconnect: \(reason ?? "none")")
         let wasActive = isConnectionActive
         isConnectionActive = false
         cancelTimers()
@@ -703,14 +707,16 @@ final class AlexaPushClient: NSObject, URLSessionWebSocketDelegate {
             }
         }
 
-        // Resilient fallback: if a FABE frame carries a {"command":...} JSON payload
-        // with slightly different header/subchannel framing, extract it directly.
+        // Resilient fallback: if a FABE frame carries a JSON command payload
+        // with slightly different header/subchannel framing, locate the first '{' byte directly
+        // (avoids UTF-8 decoding failures on binary header bytes and works with any JSON key order).
         if result.command == nil, data.count > 28 {
-            let searchSlice = data.subdata(in: 24..<(data.count - 4))
-            if let text = String(data: searchSlice, encoding: .utf8),
-               let range = text.range(of: #"{"command":"#) {
-                let candidate = String(text[range.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let (cmd, inner) = extractCommandJSON(from: candidate) {
+            let bodyEnd = data.count - 4
+            let braceByte = UInt8(ascii: "{")
+            if let braceIdx = data[24..<bodyEnd].firstIndex(of: braceByte) {
+                let jsonData = data.subdata(in: braceIdx..<bodyEnd)
+                if let candidate = String(data: jsonData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let (cmd, inner) = extractCommandJSON(from: candidate) {
                     result.command = cmd
                     result.payload = inner
                 }
@@ -774,6 +780,9 @@ final class AlexaPushClient: NSObject, URLSessionWebSocketDelegate {
                 return .volumeChange(serialNumber: serial, volume: clamped, isMuted: muted)
             }
             return nil
+
+        case "PUSH_CONTENT_FOCUS_CHANGE":
+            return .contentFocusChange(serialNumber: serial)
 
         default:
             return nil

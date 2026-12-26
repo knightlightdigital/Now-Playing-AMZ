@@ -47,6 +47,7 @@ final class AlexaBridgeClient: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var progressTask: Task<Void, Never>?
     private var volumeDebounceTask: Task<Void, Never>?
+    private var volumeSendTask: Task<Void, Never>?
     private var volumeReconcileTask: Task<Void, Never>?
     private var isPollingPlayers = false
     private var isRefreshingSession = false
@@ -95,6 +96,7 @@ final class AlexaBridgeClient: ObservableObject {
         pollTask?.cancel()
         progressTask?.cancel()
         volumeDebounceTask?.cancel()
+        volumeSendTask?.cancel()
         volumeReconcileTask?.cancel()
         cancelDeviceRefreshTasks()
         pushClient.stop()
@@ -182,6 +184,7 @@ final class AlexaBridgeClient: ObservableObject {
     func logout() {
         pollTask?.cancel()
         volumeDebounceTask?.cancel()
+        volumeSendTask?.cancel()
         volumeReconcileTask?.cancel()
         cancelDeviceRefreshTasks()
         pushClient.stop()
@@ -250,7 +253,8 @@ final class AlexaBridgeClient: ObservableObject {
 
         volumeSyncHoldUntil = Date().addingTimeInterval(2.5)
         volumeDebounceTask = Task {
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            // Keep drag debounce conservative so /api/behaviors/preview doesn't hit Amazon's rate limit
+            try? await Task.sleep(nanoseconds: 750_000_000)
             guard !Task.isCancelled else { return }
             if clamped == lastSentVolume && targetSerial == lastVolumeDeviceSerial {
                 return
@@ -467,6 +471,8 @@ final class AlexaBridgeClient: ObservableObject {
                 } else {
                     durationSec = existing.durationSeconds
                 }
+                let trackLikelyChanged = (existing.progressSeconds > 5 && progressSec <= 3)
+                    || (durationSec > 0 && existing.durationSeconds > 0 && durationSec != existing.durationSeconds)
                 playerBySerial[serial] = NowPlaying(
                     deviceSerialNumber: existing.deviceSerialNumber,
                     deviceName: existing.deviceName,
@@ -486,7 +492,14 @@ final class AlexaBridgeClient: ObservableObject {
                     updatedAt: AlexaParser.isoNow()
                 )
                 publishState()
+                if trackLikelyChanged {
+                    scheduleDeviceAndParentGroupRefresh(serial, delayMs: 300, followUpDelayMs: 1500)
+                }
             }
+
+        case .contentFocusChange(let serial):
+            lastActiveSerial = serial
+            scheduleDeviceAndParentGroupRefresh(serial, delayMs: 400, followUpDelayMs: 1600)
 
         case .volumeChange(let serial, let vol, let muted):
             let now = Date()
@@ -586,22 +599,28 @@ final class AlexaBridgeClient: ObservableObject {
             var tickCount = 0
             while !Task.isCancelled {
                 guard let self else { break }
-                let isPlaying = (self.nowPlaying?.state == .playing)
-                let delaySeconds: UInt64
-                if self.wsConnected {
-                    delaySeconds = isPlaying ? 8 : 20
-                } else {
-                    delaySeconds = isPlaying ? 5 : 15
-                }
+                let activePlayingSerial: String? = {
+                    guard let np = self.nowPlaying, np.state == .playing, !np.deviceSerialNumber.isEmpty else {
+                        return nil
+                    }
+                    return np.deviceSerialNumber
+                }()
+
+                // While actively playing, poll just the active speaker every 3s (1 lightweight request)
+                // for fast track updates without triggering rate limits; full-scan all speakers every ~30s.
+                let delaySeconds: UInt64 = (activePlayingSerial != nil) ? 3 : 12
                 try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
                 guard !Task.isCancelled, self.status == .connected else { break }
 
                 tickCount += 1
-                // Refresh device list periodically
-                if tickCount % 12 == 0 {
-                    await self.fetchDevices()
+                if let serial = activePlayingSerial, tickCount % 10 != 0 {
+                    await self.refreshSingleDevice(serial, emit: true)
+                } else {
+                    if tickCount % 20 == 0 {
+                        await self.fetchDevices()
+                    }
+                    await self.pollPlayers()
                 }
-                await self.pollPlayers()
             }
         }
     }
@@ -633,12 +652,20 @@ final class AlexaBridgeClient: ObservableObject {
 
         async let volumesTask: Void = fetchAllDeviceVolumes(emit: false)
 
-        await withTaskGroup(of: Void.self) { group in
-            for device in targets {
-                group.addTask { [weak self] in
-                    await self?.refreshSingleDevice(device.serialNumber, emit: false)
+        // Poll online devices in small batches (4 at a time) to stay well under Amazon's rate limit
+        let batchSize = 4
+        var idx = 0
+        while idx < targets.count {
+            let end = min(idx + batchSize, targets.count)
+            let batch = targets[idx..<end]
+            await withTaskGroup(of: Void.self) { group in
+                for device in batch {
+                    group.addTask { [weak self] in
+                        await self?.refreshSingleDevice(device.serialNumber, emit: false)
+                    }
                 }
             }
+            idx = end
         }
 
         await volumesTask
@@ -823,31 +850,37 @@ final class AlexaBridgeClient: ObservableObject {
             }
         }
 
-        Task {
+        volumeSendTask?.cancel()
+        volumeSendTask = Task { [weak self] in
+            guard let self else { return }
             do {
-                try await withAuthRetry {
+                try await self.withAuthRetry {
                     try await self.apiClient.sendAbsoluteVolume(clamped, to: device)
                 }
+                guard !Task.isCancelled else { return }
+                self.errorMessage = nil
                 let now = Date()
                 let entry = DeviceVolume(volume: clamped, muted: clamped == 0, updatedAt: now)
-                volumeBySerial[targetSerial] = entry
+                self.volumeBySerial[targetSerial] = entry
                 if device.isGroup {
                     for member in device.clusterMembers {
-                        volumeBySerial[member] = entry
+                        self.volumeBySerial[member] = entry
                     }
                 }
-                publishState()
+                self.publishState()
 
-                volumeReconcileTask?.cancel()
-                volumeReconcileTask = Task { [weak self = self] in
+                self.volumeReconcileTask?.cancel()
+                self.volumeReconcileTask = Task { [weak self = self] in
                     try? await Task.sleep(nanoseconds: 2_600_000_000)
                     guard !Task.isCancelled else { return }
                     await self?.fetchAllDeviceVolumes(emit: true)
                 }
             } catch AlexaAPIError.unauthorized {
-                handleExpiredSession()
+                self.handleExpiredSession()
+            } catch is CancellationError {
+                return
             } catch {
-                errorMessage = error.localizedDescription
+                self.errorMessage = error.localizedDescription
             }
         }
     }
